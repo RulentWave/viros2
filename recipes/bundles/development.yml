@@ -5,6 +5,8 @@ modules:
         - keys/microsoft.asc
         - keys/obs-systemd.asc
     install:
+      skip-broken: true
+      skip-unavailable: true
       packages:
         - rustup
         - black
