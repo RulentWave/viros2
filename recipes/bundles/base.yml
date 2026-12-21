@@ -15,5 +15,6 @@ modules:
         - zellij
         - yazi
         - starship
+        - unar
 
   - from-file: bundles/base-common.yml
