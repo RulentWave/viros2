@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import json
 import math
 import os
+import secrets
 import shlex
 import stat
 import sys
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -35,10 +39,25 @@ INTERNAL_ERROR = -32603
 
 ACP_PROTOCOL_VERSION = 1
 SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB
-SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-DEFAULT_MCP_VERSION = "2024-11-05"
+SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_MCP_VERSION = "2025-11-25"
 SERVER_NAME = "acp-mcp"
 SERVER_VERSION = "0.1.0"
+
+# MCP Tasks (2025-11-25 / SEP-1686) defaults and bounds.
+MCP_TASKS_VERSION = "2025-11-25"
+DEFAULT_TASK_TTL_MS = 300_000
+MAX_TASK_TTL_MS = 3_600_000
+DEFAULT_TASK_POLL_INTERVAL_MS = 500
+MAX_ACTIVE_TASKS = 100
+MAX_STORED_TASKS = 500
+TASK_LIST_PAGE_SIZE = 50
+MAX_CURSOR_DIGITS = 18
+RELATED_TASK_META_KEY = "io.modelcontextprotocol/related-task"
+
+_CURRENT_TASK_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_CURRENT_TASK_ID", default=None
+)
 
 # RFC 5424 severity ordering used by MCP `logging/setLevel`.
 LOG_LEVEL_ORDER: dict[str, int] = {
@@ -55,6 +74,8 @@ LOG_LEVEL_ORDER: dict[str, int] = {
 PermissionNotifier = Callable[[dict[str, Any]], Awaitable[None]]
 PermissionHandler = Callable[..., Awaitable[dict[str, Any]]]
 DisconnectHandler = Callable[[str, int], None]
+TaskStatusNotifier = Callable[[dict[str, Any]], Awaitable[None]]
+TaskStateCallback = Callable[[str, str, str], Awaitable[None]]
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -681,15 +702,19 @@ class PendingPermission:
     tool_call: dict[str, Any]
     options: list[dict[str, Any]]
     future: asyncio.Future[dict[str, Any]] = field(repr=False)
+    task_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "permission_id": self.permission_id,
             "agent": self.agent_name,
             "session_id": self.session_id,
             "tool_call": self.tool_call,
             "options": self.options,
         }
+        if self.task_id is not None:
+            payload["task_id"] = self.task_id
+        return payload
 
 
 async def _terminate_and_reap(proc: asyncio.subprocess.Process | None) -> None:
@@ -973,7 +998,7 @@ class AcpClient:
         except asyncio.CancelledError:
             if not self._closed and not self._closing and self.is_running:
                 try:
-                    await asyncio.shield(self.cancel(session_id))
+                    await asyncio.wait_for(asyncio.shield(self.cancel(session_id)), timeout=0.5)
                 except Exception:
                     pass
             raise
@@ -1372,8 +1397,11 @@ class SessionManager:
         self._creating_sessions: dict[str, int] = {}
         self._sessions: dict[str, SessionRecord] = {}
         self._pending_permissions: dict[str, PendingPermission] = {}
+        self._active_prompts: set[str] = set()
+        self._active_task_by_session: dict[str, str] = {}
         self._permission_counter = 0
         self._permission_notify_callback: PermissionNotifier | None = None
+        self._task_state_callback: TaskStateCallback | None = None
         self._shutting_down = False
         self._lock = asyncio.Lock()
 
@@ -1388,6 +1416,10 @@ class SessionManager:
         """Register an async callback invoked with a pending permission dict."""
         self._permission_notify_callback = callback
 
+    def set_task_state_callback(self, callback: TaskStateCallback | None) -> None:
+        """Register an async callback invoked when a task pauses for or resumes from permission."""
+        self._task_state_callback = callback
+
     def _on_agent_disconnect(self, agent_name: str, gen: int) -> None:
         """Drop stale sessions and cancel pending permissions after unexpected agent exit."""
         client = self._clients.get(agent_name)
@@ -1397,6 +1429,19 @@ class SessionManager:
         stale_ids = [sid for sid, rec in self._sessions.items() if rec.agent_name == agent_name]
         for sid in stale_ids:
             self._sessions.pop(sid, None)
+            self._active_task_by_session.pop(sid, None)
+
+    def cancel_task_permissions(self, task_id: str) -> None:
+        """Cancel pending forwarded permissions owned by `task_id` and drop its session mapping."""
+        for perm_id, pending in list(self._pending_permissions.items()):
+            if pending.task_id != task_id:
+                continue
+            self._pending_permissions.pop(perm_id, None)
+            if not pending.future.done():
+                pending.future.set_result({"outcome": "cancelled"})
+        for sid, mapped in list(self._active_task_by_session.items()):
+            if mapped == task_id:
+                self._active_task_by_session.pop(sid, None)
 
     async def _handle_forwarded_permission(
         self,
@@ -1413,6 +1458,7 @@ class SessionManager:
         bridge_session_id = (
             make_bridge_session_id(agent_name, upstream_session_id) if upstream_session_id else ""
         )
+        task_id = self._active_task_by_session.get(bridge_session_id) if bridge_session_id else None
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         pending = PendingPermission(
             permission_id=perm_id,
@@ -1422,19 +1468,48 @@ class SessionManager:
             tool_call=tool_call,
             options=options,
             future=fut,
+            task_id=task_id,
         )
         self._pending_permissions[perm_id] = pending
+        cancelled_by_teardown = False
         try:
-            if self._permission_notify_callback is not None:
+            if task_id is not None and self._task_state_callback is not None:
+                title = tool_call.get("title") if isinstance(tool_call.get("title"), str) else ""
+                opt_ids = [
+                    opt["optionId"]
+                    for opt in options
+                    if isinstance(opt, dict) and isinstance(opt.get("optionId"), str)
+                ]
+                opts_str = ", ".join(opt_ids) if opt_ids else "(none)"
+                msg = f"Permission required ({perm_id}): {title or 'tool call'} — options: {opts_str}"
+                try:
+                    await self._task_state_callback(task_id, "input_required", msg)
+                except Exception as exc:
+                    print(f"[acp-mcp] failed updating task {task_id} for {perm_id}: {exc}", file=sys.stderr)
+            if fut.done():
+                return fut.result()
+            if self._permission_notify_callback is not None and not self._shutting_down:
                 try:
                     await self._permission_notify_callback(pending.to_dict())
                 except Exception as exc:
                     print(f"[acp-mcp] failed notifying host about {perm_id}: {exc}", file=sys.stderr)
             return await fut
         except asyncio.CancelledError:
+            cancelled_by_teardown = True
             return {"outcome": "cancelled"}
         finally:
             self._pending_permissions.pop(perm_id, None)
+            if (
+                not cancelled_by_teardown
+                and task_id is not None
+                and self._task_state_callback is not None
+                and not self._shutting_down
+                and not any(p.task_id == task_id for p in self._pending_permissions.values())
+            ):
+                try:
+                    await self._task_state_callback(task_id, "working", "Resumed after permission response")
+                except Exception as exc:
+                    print(f"[acp-mcp] failed resuming task {task_id}: {exc}", file=sys.stderr)
 
     def list_permissions(self, session_id: str | None = None) -> list[dict[str, Any]]:
         if session_id is not None and not session_id:
@@ -1740,7 +1815,16 @@ class SessionManager:
             raise AcpError(f"Unknown session_id: {session_id!r}")
         agent_cfg = self.config.resolve_agent(record.agent_name)
         client = await self.get_client(record.agent_name)
+        if self._sessions.get(session_id) is not record:
+            raise AcpError(f"Unknown session_id: {session_id!r}")
+        if session_id in self._active_prompts:
+            raise AcpError(f"Session {session_id!r} already has an in-flight prompt")
+
         timeout = timeout_seconds if timeout_seconds is not None else self.config.effective_timeout(agent_cfg)
+        task_id = _CURRENT_TASK_ID.get()
+        self._active_prompts.add(session_id)
+        if task_id is not None:
+            self._active_task_by_session[session_id] = task_id
         try:
             result = await client.prompt(
                 record.upstream_session_id,
@@ -1748,9 +1832,11 @@ class SessionManager:
                 content_blocks=content_blocks,
                 timeout=timeout,
             )
-        except BaseException:
+        finally:
             self._cancel_permissions_for(session_id=session_id)
-            raise
+            self._active_prompts.discard(session_id)
+            if task_id is not None and self._active_task_by_session.get(session_id) == task_id:
+                self._active_task_by_session.pop(session_id, None)
         record.turns += 1
         result.session_id = record.session_id
         return result
@@ -1821,6 +1907,7 @@ class SessionManager:
         if record is None:
             raise AcpError(f"Unknown session_id: {session_id!r}")
         self._cancel_permissions_for(session_id=session_id)
+        self._active_task_by_session.pop(session_id, None)
         agent_stopped = False
         has_active = any(r.agent_name == record.agent_name for r in self._sessions.values())
         has_creating = self._creating_sessions.get(record.agent_name, 0) > 0
@@ -1840,6 +1927,7 @@ class SessionManager:
             dropped = [sid for sid, rec in self._sessions.items() if rec.agent_name == agent_cfg.name]
             for sid in dropped:
                 self._sessions.pop(sid, None)
+                self._active_task_by_session.pop(sid, None)
             if client is None:
                 return False
             await client.close()
@@ -1848,6 +1936,7 @@ class SessionManager:
     async def close_all(self) -> None:
         self._shutting_down = True
         self._cancel_permissions_for()
+        self._active_task_by_session.clear()
         async with self._lock:
             agent_names = set(self._clients) | set(self._agent_locks)
         # Close each client outside per-agent locks so an in-flight start() unblocks immediately.
@@ -1861,6 +1950,326 @@ class SessionManager:
 
 
 # ---------------------------------------------------------------------------
+# MCP Tasks (2025-11-25 / SEP-1686)
+# ---------------------------------------------------------------------------
+
+
+class TaskStatus(str, Enum):
+    """MCP `2025-11-25` task lifecycle states."""
+
+    WORKING = "working"
+    INPUT_REQUIRED = "input_required"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _extract_error_message(tool_result: dict[str, Any]) -> str:
+    content = tool_result.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                text = block["text"].strip()
+                if text:
+                    return text if len(text) <= 240 else text[:237] + "..."
+    return "Task failed"
+
+
+def _parse_task_cursor(cursor: str | None) -> int:
+    if cursor is None:
+        return 0
+    if not cursor or not cursor.isascii() or not cursor.isdigit() or len(cursor) > MAX_CURSOR_DIGITS:
+        raise JsonRpcError(INVALID_PARAMS, f"Invalid cursor: {cursor!r}")
+    try:
+        return int(cursor)
+    except ValueError as exc:
+        raise JsonRpcError(INVALID_PARAMS, f"Invalid cursor: {cursor!r}") from exc
+
+
+@dataclass
+class TaskRecord:
+    """In-memory record for one MCP `2025-11-25` asynchronous task."""
+
+    task_id: str
+    tool_name: str
+    status: TaskStatus
+    status_message: str
+    created_at: str
+    last_updated_at: str
+    ttl_ms: int
+    poll_interval_ms: int = DEFAULT_TASK_POLL_INTERVAL_MS
+    done_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    start_gate: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    runner: asyncio.Task[None] | None = field(default=None, repr=False)
+    on_cancel: Callable[[], None] | None = field(default=None, repr=False)
+    result: dict[str, Any] | None = field(default=None, repr=False)
+    rpc_error: JsonRpcError | None = field(default=None, repr=False)
+    expires_at_monotonic: float | None = field(default=None, repr=False)
+
+    def release(self) -> None:
+        """Allow the background runner to proceed once CreateTaskResult is enqueued."""
+        self.start_gate.set()
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "taskId": self.task_id,
+            "status": self.status.value,
+            "createdAt": self.created_at,
+            "lastUpdatedAt": self.last_updated_at,
+            "ttl": self.ttl_ms,
+            "pollInterval": self.poll_interval_ms,
+        }
+        if self.status_message:
+            payload["statusMessage"] = self.status_message
+        return payload
+
+
+class TaskManager:
+    """Manages MCP `2025-11-25` task lifecycle, TTL retention, notifications, and results."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[str, TaskRecord] = {}
+        self._status_notifier: TaskStatusNotifier | None = None
+        self._closing = False
+
+    def set_status_notifier(self, callback: TaskStatusNotifier | None) -> None:
+        self._status_notifier = callback
+
+    def parse_task_params(self, raw_task: Any) -> int:
+        if not isinstance(raw_task, dict):
+            raise JsonRpcError(INVALID_PARAMS, "params.task must be an object")
+        extra_keys = sorted(set(raw_task) - {"ttl"})
+        if extra_keys:
+            raise JsonRpcError(
+                INVALID_PARAMS,
+                f"Unexpected field(s) in params.task: {', '.join(extra_keys)}",
+            )
+        raw_ttl = raw_task.get("ttl")
+        if raw_ttl is None:
+            return DEFAULT_TASK_TTL_MS
+        ttl_num = _validate_positive_finite(
+            raw_ttl,
+            "params.task.ttl",
+            lambda msg: JsonRpcError(INVALID_PARAMS, msg),
+        )
+        return max(1, min(int(ttl_num), MAX_TASK_TTL_MS))
+
+    def _prune_expired(self, *, reserve: int = 0) -> None:
+        now = time.monotonic()
+        expired = [
+            tid
+            for tid, rec in self._tasks.items()
+            if rec.expires_at_monotonic is not None and rec.expires_at_monotonic <= now
+        ]
+        for tid in expired:
+            self._tasks.pop(tid, None)
+        limit = max(0, MAX_STORED_TASKS - reserve)
+        if len(self._tasks) > limit:
+            terminal = sorted(
+                (rec for rec in self._tasks.values() if rec.status.is_terminal),
+                key=lambda r: r.expires_at_monotonic if r.expires_at_monotonic is not None else float("inf"),
+            )
+            for rec in terminal:
+                if len(self._tasks) <= limit:
+                    break
+                self._tasks.pop(rec.task_id, None)
+
+    async def _emit_status(self, record: TaskRecord) -> None:
+        if self._status_notifier is None:
+            return
+        try:
+            await self._status_notifier(record.to_dict())
+        except Exception as exc:
+            print(f"[acp-mcp] failed emitting status for task {record.task_id}: {exc}", file=sys.stderr)
+
+    def _transition(self, record: TaskRecord, status: TaskStatus, message: str) -> bool:
+        if record.status.is_terminal:
+            return False
+        changed = record.status != status or record.status_message != message
+        record.status = status
+        record.status_message = message
+        record.last_updated_at = _utc_now_iso()
+        if status.is_terminal:
+            record.expires_at_monotonic = time.monotonic() + (record.ttl_ms / 1000.0)
+            record.done_event.set()
+        return changed
+
+    async def create_task(
+        self,
+        tool_name: str,
+        ttl_ms: int,
+        coro_factory: Callable[[], Awaitable[dict[str, Any]]],
+        *,
+        on_cancel: Callable[[str], None] | None = None,
+        defer_start: bool = False,
+    ) -> TaskRecord:
+        if self._closing:
+            raise JsonRpcError(INTERNAL_ERROR, "Bridge is shutting down")
+        self._prune_expired(reserve=1)
+        active_count = sum(1 for rec in self._tasks.values() if not rec.status.is_terminal)
+        if active_count >= MAX_ACTIVE_TASKS:
+            raise JsonRpcError(INTERNAL_ERROR, f"Too many active tasks (limit: {MAX_ACTIVE_TASKS})")
+        now_iso = _utc_now_iso()
+        task_id = secrets.token_urlsafe(16)
+        record = TaskRecord(
+            task_id=task_id,
+            tool_name=tool_name,
+            status=TaskStatus.WORKING,
+            status_message=f"Running {tool_name}...",
+            created_at=now_iso,
+            last_updated_at=now_iso,
+            ttl_ms=ttl_ms,
+        )
+        if on_cancel is not None:
+            record.on_cancel = lambda: on_cancel(task_id)
+        if not defer_start:
+            record.start_gate.set()
+        self._tasks[task_id] = record
+
+        async def _run() -> None:
+            token = _CURRENT_TASK_ID.set(task_id)
+            changed = False
+            try:
+                await record.start_gate.wait()
+                if record.status.is_terminal:
+                    return
+                tool_result = await coro_factory()
+                if not record.status.is_terminal:
+                    record.result = tool_result
+                    if tool_result.get("isError") is True:
+                        changed = self._transition(
+                            record,
+                            TaskStatus.FAILED,
+                            _extract_error_message(tool_result),
+                        )
+                    else:
+                        changed = self._transition(record, TaskStatus.COMPLETED, "Completed")
+            except JsonRpcError as exc:
+                if not record.status.is_terminal:
+                    record.rpc_error = exc
+                    changed = self._transition(record, TaskStatus.FAILED, exc.message)
+            except asyncio.CancelledError:
+                if not record.status.is_terminal:
+                    changed = self._transition(record, TaskStatus.CANCELLED, "Task cancelled")
+            except Exception as exc:
+                if not record.status.is_terminal:
+                    record.rpc_error = JsonRpcError(INTERNAL_ERROR, str(exc))
+                    changed = self._transition(record, TaskStatus.FAILED, str(exc))
+            finally:
+                _CURRENT_TASK_ID.reset(token)
+                if record.expires_at_monotonic is None:
+                    record.expires_at_monotonic = time.monotonic() + (record.ttl_ms / 1000.0)
+                record.done_event.set()
+                if changed:
+                    await self._emit_status(record)
+
+        record.runner = asyncio.create_task(_run(), name=f"mcp-task-{task_id}")
+        return record
+
+    async def mark_input_required(self, task_id: str, message: str) -> None:
+        record = self._tasks.get(task_id)
+        if record is None or record.status.is_terminal:
+            return
+        if self._transition(record, TaskStatus.INPUT_REQUIRED, message):
+            await self._emit_status(record)
+
+    async def mark_working(self, task_id: str, message: str = "Working...") -> None:
+        record = self._tasks.get(task_id)
+        if record is None or record.status.is_terminal:
+            return
+        if self._transition(record, TaskStatus.WORKING, message):
+            await self._emit_status(record)
+
+    def get_task(self, task_id: str) -> TaskRecord:
+        self._prune_expired()
+        record = self._tasks.get(task_id)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Unknown or expired taskId: {task_id!r}")
+        return record
+
+    def list_tasks(self, cursor: str | None = None) -> dict[str, Any]:
+        self._prune_expired()
+        offset = _parse_task_cursor(cursor)
+        records = list(self._tasks.values())
+        page = records[offset : offset + TASK_LIST_PAGE_SIZE]
+        payload: dict[str, Any] = {"tasks": [rec.to_dict() for rec in page]}
+        next_offset = offset + len(page)
+        if next_offset < len(records):
+            payload["nextCursor"] = str(next_offset)
+        return payload
+
+    async def get_result(self, task_id: str) -> dict[str, Any]:
+        record = self.get_task(task_id)
+        await record.done_event.wait()
+        if record.rpc_error is not None:
+            raise record.rpc_error
+        if record.result is not None:
+            out = dict(record.result)
+            existing_meta = out.get("_meta")
+            meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+            meta[RELATED_TASK_META_KEY] = {"taskId": task_id}
+            out["_meta"] = meta
+            return out
+        if record.status == TaskStatus.CANCELLED:
+            raise JsonRpcError(INTERNAL_ERROR, record.status_message or "Task was cancelled")
+        raise JsonRpcError(INTERNAL_ERROR, record.status_message or "Task failed without result")
+
+    async def cancel_task(self, task_id: str, *, emit_status: bool = True) -> TaskRecord:
+        record = self.get_task(task_id)
+        if record.status.is_terminal:
+            raise JsonRpcError(
+                INVALID_PARAMS,
+                f"Cannot cancel task {task_id!r} in terminal status {record.status.value!r}",
+            )
+        changed = self._transition(record, TaskStatus.CANCELLED, "Task cancelled by client")
+        if record.on_cancel is not None:
+            try:
+                record.on_cancel()
+            except Exception as exc:
+                print(f"[acp-mcp] on_cancel failed for task {task_id}: {exc}", file=sys.stderr)
+        runner = record.runner
+        if runner is not None and not runner.done():
+            runner.cancel()
+            await asyncio.wait({runner}, timeout=0.6)
+        if changed and emit_status:
+            await self._emit_status(record)
+        return record
+
+    def request_cancel_all(self) -> list[asyncio.Task[None]]:
+        """Mark all tasks cancelled, unblock waiters, and schedule runner cancellation."""
+        self._closing = True
+        runners: list[asyncio.Task[None]] = []
+        for record in list(self._tasks.values()):
+            if not record.status.is_terminal:
+                self._transition(record, TaskStatus.CANCELLED, "Bridge shutting down")
+                if record.on_cancel is not None:
+                    try:
+                        record.on_cancel()
+                    except Exception:
+                        pass
+            else:
+                record.done_event.set()
+            record.start_gate.set()
+            if record.runner is not None and not record.runner.done():
+                record.runner.cancel()
+                runners.append(record.runner)
+        return runners
+
+    async def close_all(self) -> None:
+        runners = self.request_cancel_all()
+        if runners:
+            await asyncio.wait(runners, timeout=3.0)
+
+
+# ---------------------------------------------------------------------------
 # MCP stdio server
 # ---------------------------------------------------------------------------
 
@@ -1868,6 +2277,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "list_agents",
         "description": "List configured ACP agents (e.g. opencode), their commands, and running status.",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -1876,6 +2286,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "Send a task prompt to an ACP agent as a subagent. Starts the agent and creates a "
             "session automatically unless `session_id` is supplied to continue an existing session."
         ),
+        "execution": {"taskSupport": "optional"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1904,6 +2315,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "start_session",
         "description": "Create a persistent ACP session for multi-turn subagent collaboration.",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1923,6 +2335,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "load_session",
         "description": "Resume an existing ACP session via `session/load`.",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1942,6 +2355,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "set_mode",
         "description": "Switch the active mode for an ACP session (`session/set_mode`).",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1955,6 +2369,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "set_config_option",
         "description": "Set an ACP session config option (`session/set_config_option`).",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1969,6 +2384,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "set_model",
         "description": "Switch the active model for an ACP session (`session/set_model`, with config-option fallback).",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1982,6 +2398,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "list_permissions",
         "description": "List pending forwarded ACP `session/request_permission` requests awaiting a decision.",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1993,6 +2410,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "respond_permission",
         "description": "Approve, reject, or cancel a pending forwarded ACP permission request.",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2007,6 +2425,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "prompt_session",
         "description": "Send a follow-up prompt (text and/or ACP content blocks) to an active ACP session.",
+        "execution": {"taskSupport": "optional"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2027,6 +2446,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "cancel_session",
         "description": "Send ACP `session/cancel` to abort an in-flight prompt on a session.",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2039,6 +2459,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "list_sessions",
         "description": "List active ACP sessions managed by this bridge.",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2050,6 +2471,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "close_session",
         "description": "Close and remove a tracked ACP session.",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2066,6 +2488,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "stop_agent",
         "description": "Terminate a running ACP agent subprocess and drop its sessions.",
+        "execution": {"taskSupport": "forbidden"},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2081,6 +2504,11 @@ _TOOL_ALLOWED_KEYS: dict[str, frozenset[str]] = {
     tool["name"]: frozenset(tool["inputSchema"].get("properties", {}).keys())
     for tool in TOOL_DEFINITIONS
 }
+_TASK_SUPPORTED_TOOLS: frozenset[str] = frozenset(
+    tool["name"]
+    for tool in TOOL_DEFINITIONS
+    if tool.get("execution", {}).get("taskSupport") in {"optional", "required"}
+)
 
 
 def _text_tool_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
@@ -2140,15 +2568,42 @@ def _optional_dict_list(args: dict[str, Any], key: str) -> list[dict[str, Any]] 
     return list(value)
 
 
+def _validate_allowed_keys(params: dict[str, Any], allowed: frozenset[str], context: str) -> None:
+    extra_keys = sorted(set(params) - allowed)
+    if extra_keys:
+        raise JsonRpcError(
+            INVALID_PARAMS,
+            f"Unexpected parameter(s) for {context}: {', '.join(extra_keys)}",
+        )
+
+
+def _tool_definitions_for_version(protocol_version: str) -> list[dict[str, Any]]:
+    if protocol_version == MCP_TASKS_VERSION:
+        return TOOL_DEFINITIONS
+    return [{k: v for k, v in tool.items() if k != "execution"} for tool in TOOL_DEFINITIONS]
+
+
 class McpBridgeServer:
     def __init__(self, sessions: SessionManager) -> None:
         self.sessions = sessions
-        self._write_lock = asyncio.Lock()
+        self.tasks = TaskManager()
+        self.sessions.set_task_state_callback(self._on_task_state_change)
         self._inflight: set[asyncio.Task[None]] = set()
         self._inflight_by_id: dict[int | str, asyncio.Task[None]] = {}
+        self._protocol_version: str = DEFAULT_MCP_VERSION
         self._log_level: str = "debug"
         self._shutting_down = False
         self._pipe_broken = False
+        self._defer_task_start = False
+
+    def _tasks_enabled(self) -> bool:
+        return self._protocol_version == MCP_TASKS_VERSION
+
+    async def _on_task_state_change(self, task_id: str, state: str, message: str) -> None:
+        if state == "input_required":
+            await self.tasks.mark_input_required(task_id, message)
+        elif state == "working":
+            await self.tasks.mark_working(task_id, message)
 
     def _should_emit_log(self, level: str) -> bool:
         return LOG_LEVEL_ORDER.get(level, 0) >= LOG_LEVEL_ORDER.get(self._log_level, 0)
@@ -2181,11 +2636,22 @@ class McpBridgeServer:
             if method == "initialize":
                 requested = params.get("protocolVersion")
                 version = requested if requested in SUPPORTED_MCP_VERSIONS else DEFAULT_MCP_VERSION
+                self._protocol_version = version
+                capabilities: dict[str, Any] = {
+                    "tools": {"listChanged": False},
+                    "logging": {},
+                }
+                if version == MCP_TASKS_VERSION:
+                    capabilities["tasks"] = {
+                        "list": {},
+                        "cancel": {},
+                        "requests": {"tools": {"call": {}}},
+                    }
                 return make_result(
                     req_id,
                     {
                         "protocolVersion": version,
-                        "capabilities": {"tools": {"listChanged": False}, "logging": {}},
+                        "capabilities": capabilities,
                         "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                     },
                 )
@@ -2199,9 +2665,35 @@ class McpBridgeServer:
                 self._log_level = level
                 return make_result(req_id, {})
             if method == "tools/list":
-                return make_result(req_id, {"tools": TOOL_DEFINITIONS})
+                return make_result(req_id, {"tools": _tool_definitions_for_version(self._protocol_version)})
             if method == "tools/call":
                 return make_result(req_id, await self._handle_tool_call(params))
+            if method == "tasks/get":
+                if not self._tasks_enabled():
+                    return make_error(req_id, METHOD_NOT_FOUND, f"Unknown MCP method: {method}")
+                _validate_allowed_keys(params, frozenset({"taskId", "_meta"}), method)
+                task_id = _require_str(params, "taskId")
+                return make_result(req_id, self.tasks.get_task(task_id).to_dict())
+            if method == "tasks/result":
+                if not self._tasks_enabled():
+                    return make_error(req_id, METHOD_NOT_FOUND, f"Unknown MCP method: {method}")
+                _validate_allowed_keys(params, frozenset({"taskId", "_meta"}), method)
+                task_id = _require_str(params, "taskId")
+                return make_result(req_id, await self.tasks.get_result(task_id))
+            if method == "tasks/list":
+                if not self._tasks_enabled():
+                    return make_error(req_id, METHOD_NOT_FOUND, f"Unknown MCP method: {method}")
+                _validate_allowed_keys(params, frozenset({"cursor", "_meta"}), method)
+                cursor: str | None = None
+                if "cursor" in params:
+                    cursor = _require_str(params, "cursor")
+                return make_result(req_id, self.tasks.list_tasks(cursor=cursor))
+            if method == "tasks/cancel":
+                if not self._tasks_enabled():
+                    return make_error(req_id, METHOD_NOT_FOUND, f"Unknown MCP method: {method}")
+                _validate_allowed_keys(params, frozenset({"taskId", "_meta"}), method)
+                task_id = _require_str(params, "taskId")
+                return make_result(req_id, (await self.tasks.cancel_task(task_id)).to_dict())
             return make_error(req_id, METHOD_NOT_FOUND, f"Unknown MCP method: {method}")
         except JsonRpcError as exc:
             return make_error(req_id, exc.code, exc.message, exc.data)
@@ -2231,30 +2723,99 @@ class McpBridgeServer:
                 f"Unexpected argument(s) for tool {name!r}: {', '.join(extra_keys)}",
             )
 
+        ttl_ms: int | None = None
+        if "task" in params:
+            if not self._tasks_enabled():
+                raise JsonRpcError(
+                    INVALID_PARAMS,
+                    f"Tasks require protocolVersion {MCP_TASKS_VERSION!r}",
+                )
+            if name not in _TASK_SUPPORTED_TOOLS:
+                raise JsonRpcError(INVALID_PARAMS, f"Tool {name!r} does not support task execution")
+            ttl_ms = self.tasks.parse_task_params(params["task"])
+
+        # For task-supported tools, validate argument types synchronously before spawning a task.
+        if name == "run_agent":
+            prompt_text = _optional_str(arguments, "prompt")
+            content_blocks = _optional_dict_list(arguments, "content_blocks")
+            agent_name = _optional_nonempty_str(arguments, "agent")
+            cwd = _optional_nonempty_str(arguments, "cwd")
+            session_id = _optional_nonempty_str(arguments, "session_id")
+            mode_id = _optional_nonempty_str(arguments, "mode_id")
+            model_id = _optional_nonempty_str(arguments, "model_id")
+            mcp_servers = _optional_dict_list(arguments, "mcp_servers")
+            timeout_seconds = _optional_float(arguments, "timeout_seconds")
+            include_thoughts = _optional_bool(arguments, "include_thoughts", False)
+
+            async def _exec_run_agent() -> dict[str, Any]:
+                try:
+                    record, turn = await self.sessions.run_agent(
+                        prompt_text,
+                        content_blocks=content_blocks,
+                        agent=agent_name,
+                        cwd=cwd,
+                        session_id=session_id,
+                        mode_id=mode_id,
+                        model_id=model_id,
+                        mcp_servers=mcp_servers,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    payload = turn.to_dict(include_thoughts=include_thoughts)
+                    payload["agent"] = record.agent_name
+                    payload["cwd"] = record.cwd
+                    payload["turns"] = record.turns
+                    if record.current_mode_id:
+                        payload["current_mode_id"] = record.current_mode_id
+                    if record.current_model_id:
+                        payload["current_model_id"] = record.current_model_id
+                    return _text_tool_result(payload)
+                except (AcpError, ConfigError) as exc:
+                    return _text_tool_result(str(exc), is_error=True)
+
+            if ttl_ms is not None:
+                task_record = await self.tasks.create_task(
+                    name,
+                    ttl_ms,
+                    _exec_run_agent,
+                    on_cancel=self.sessions.cancel_task_permissions,
+                    defer_start=self._defer_task_start,
+                )
+                return {"task": task_record.to_dict()}
+            return await _exec_run_agent()
+
+        if name == "prompt_session":
+            session_id = _require_str(arguments, "session_id")
+            prompt_text = _optional_str(arguments, "prompt")
+            content_blocks = _optional_dict_list(arguments, "content_blocks")
+            timeout_seconds = _optional_float(arguments, "timeout_seconds")
+            include_thoughts = _optional_bool(arguments, "include_thoughts", False)
+
+            async def _exec_prompt_session() -> dict[str, Any]:
+                try:
+                    turn = await self.sessions.prompt_session(
+                        session_id,
+                        prompt_text,
+                        content_blocks=content_blocks,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    return _text_tool_result(turn.to_dict(include_thoughts=include_thoughts))
+                except (AcpError, ConfigError) as exc:
+                    return _text_tool_result(str(exc), is_error=True)
+
+            if ttl_ms is not None:
+                task_record = await self.tasks.create_task(
+                    name,
+                    ttl_ms,
+                    _exec_prompt_session,
+                    on_cancel=self.sessions.cancel_task_permissions,
+                    defer_start=self._defer_task_start,
+                )
+                return {"task": task_record.to_dict()}
+            return await _exec_prompt_session()
+
         try:
             if name == "list_agents":
                 return _text_tool_result({"agents": self.sessions.list_agents()})
-            if name == "run_agent":
-                record, turn = await self.sessions.run_agent(
-                    _optional_str(arguments, "prompt"),
-                    content_blocks=_optional_dict_list(arguments, "content_blocks"),
-                    agent=_optional_nonempty_str(arguments, "agent"),
-                    cwd=_optional_nonempty_str(arguments, "cwd"),
-                    session_id=_optional_nonempty_str(arguments, "session_id"),
-                    mode_id=_optional_nonempty_str(arguments, "mode_id"),
-                    model_id=_optional_nonempty_str(arguments, "model_id"),
-                    mcp_servers=_optional_dict_list(arguments, "mcp_servers"),
-                    timeout_seconds=_optional_float(arguments, "timeout_seconds"),
-                )
-                payload = turn.to_dict(include_thoughts=_optional_bool(arguments, "include_thoughts", False))
-                payload["agent"] = record.agent_name
-                payload["cwd"] = record.cwd
-                payload["turns"] = record.turns
-                if record.current_mode_id:
-                    payload["current_mode_id"] = record.current_mode_id
-                if record.current_model_id:
-                    payload["current_model_id"] = record.current_model_id
-                return _text_tool_result(payload)
             if name == "start_session":
                 record = await self.sessions.start_session(
                     agent=_optional_nonempty_str(arguments, "agent"),
@@ -2309,16 +2870,6 @@ class McpBridgeServer:
                         cancel=_optional_bool(arguments, "cancel", False),
                     )
                 )
-            if name == "prompt_session":
-                turn = await self.sessions.prompt_session(
-                    _require_str(arguments, "session_id"),
-                    _optional_str(arguments, "prompt"),
-                    content_blocks=_optional_dict_list(arguments, "content_blocks"),
-                    timeout_seconds=_optional_float(arguments, "timeout_seconds"),
-                )
-                return _text_tool_result(
-                    turn.to_dict(include_thoughts=_optional_bool(arguments, "include_thoughts", False))
-                )
             if name == "cancel_session":
                 session_id = _require_str(arguments, "session_id")
                 return _text_tool_result(
@@ -2341,6 +2892,7 @@ class McpBridgeServer:
             return _text_tool_result(str(exc), is_error=True)
 
     async def serve_stdio(self) -> None:
+        self._defer_task_start = True
         loop = asyncio.get_running_loop()
         use_thread_reader = False
         try:
@@ -2363,33 +2915,50 @@ class McpBridgeServer:
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
 
-        async def _write_response(response: dict[str, Any]) -> None:
-            if self._pipe_broken or self._shutting_down:
-                return
-            data = encode_message(response)
-            async with self._write_lock:
-                if self._pipe_broken or self._shutting_down:
-                    return
+        # Single dedicated outbound writer task guarantees strict single-writer stdio framing
+        # even if a request task is cancelled while stdout writes are in progress.
+        write_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+        async def _writer_loop() -> None:
+            while True:
+                item = await write_queue.get()
+                if item is None:
+                    break
+                if self._pipe_broken:
+                    continue
                 try:
-                    await asyncio.to_thread(_sync_write, data)
+                    await asyncio.to_thread(_sync_write, item)
                 except (BrokenPipeError, OSError):
                     self._pipe_broken = True
+
+        writer_task = asyncio.create_task(_writer_loop(), name="mcp-stdout-writer")
+
+        def _enqueue_response(response: dict[str, Any]) -> bool:
+            if self._pipe_broken or self._shutting_down:
+                return False
+            write_queue.put_nowait(encode_message(response))
+            return True
+
+        async def _write_response(response: dict[str, Any]) -> None:
+            _enqueue_response(response)
 
         async def _notify_permission(pending: dict[str, Any]) -> None:
             if not self._should_emit_log("warning"):
                 return
-            await _write_response(
-                make_notification(
-                    "notifications/message",
-                    {
-                        "level": "warning",
-                        "logger": SERVER_NAME,
-                        "data": {"event": "permission_requested", **pending},
-                    },
-                )
-            )
+            params: dict[str, Any] = {
+                "level": "warning",
+                "logger": SERVER_NAME,
+                "data": {"event": "permission_requested", **pending},
+            }
+            if pending.get("task_id"):
+                params["_meta"] = {RELATED_TASK_META_KEY: {"taskId": pending["task_id"]}}
+            _enqueue_response(make_notification("notifications/message", params))
+
+        async def _notify_task_status(task_dict: dict[str, Any]) -> None:
+            _enqueue_response(make_notification("notifications/tasks/status", task_dict))
 
         self.sessions.set_permission_notifier(_notify_permission)
+        self.tasks.set_status_notifier(_notify_task_status)
 
         async def _process_line(raw_line: bytes) -> None:
             try:
@@ -2403,11 +2972,32 @@ class McpBridgeServer:
             current_task = asyncio.current_task()
             if has_id and current_task is not None:
                 self._inflight_by_id[req_id] = current_task
+            created_task_id: str | None = None
+            enqueued = False
             try:
                 response = await self.handle_message(message)
                 if response is not None:
-                    await _write_response(response)
+                    res_obj = response.get("result")
+                    if (
+                        isinstance(res_obj, dict)
+                        and isinstance(res_obj.get("task"), dict)
+                        and isinstance(res_obj["task"].get("taskId"), str)
+                    ):
+                        created_task_id = res_obj["task"]["taskId"]
+                    enqueued = _enqueue_response(response)
+                    if created_task_id is not None:
+                        if enqueued:
+                            # Release runner only AFTER CreateTaskResult is enqueued so status
+                            # notifications never overtake CreateTaskResult on stdout.
+                            self.tasks.get_task(created_task_id).release()
+                        else:
+                            await self.tasks.cancel_task(created_task_id, emit_status=False)
             except asyncio.CancelledError:
+                if created_task_id is not None and not enqueued:
+                    try:
+                        await self.tasks.cancel_task(created_task_id, emit_status=False)
+                    except Exception:
+                        pass
                 raise
             finally:
                 if has_id and self._inflight_by_id.get(req_id) is current_task:
@@ -2441,17 +3031,30 @@ class McpBridgeServer:
                 task.add_done_callback(self._inflight.discard)
         finally:
             self._shutting_down = True
-            # Cancel inflight tool calls and close sessions/permissions BEFORE awaiting gather
-            # so EOF while parked on a forwarded permission or slow prompt never deadlocks.
+            # Cancel inflight tool calls and task runners synchronously, then close sessions
+            # (killing subprocesses & cancelling permissions) BEFORE awaiting runners/inflight
+            # so EOF while parked on a permission or stalled pipe exits immediately.
             inflight = list(self._inflight)
             for task in inflight:
                 if not task.done():
                     task.cancel()
+            runners = self.tasks.request_cancel_all()
             await self.sessions.close_all()
-            if inflight:
-                await asyncio.wait(inflight, timeout=5.0)
+            pending_tasks = [*runners, *inflight]
+            if pending_tasks:
+                await asyncio.wait(pending_tasks, timeout=3.0)
             self._inflight.clear()
             self._inflight_by_id.clear()
+            self._defer_task_start = False
+            write_queue.put_nowait(None)
+            try:
+                await asyncio.wait_for(writer_task, timeout=2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                writer_task.cancel()
+                try:
+                    await writer_task
+                except (asyncio.CancelledError, Exception):
+                    pass
 
 
 # ---------------------------------------------------------------------------
