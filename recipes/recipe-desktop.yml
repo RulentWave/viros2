@@ -15,7 +15,7 @@ modules:
   - from-file: bundles/base.yml
   - from-file: bundles/base-systemd.yml
   - from-file: bundles/multimedia.yml
-  - from-file: bundles/development.yml
+  - from-file: bundles/development-ext.yml
   - from-file: bundles/desktop.yml
   - from-file: bundles/steam.yml
   - from-file: bundles/zswap.yml

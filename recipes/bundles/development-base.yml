@@ -1,0 +1,24 @@
+modules:
+  - type: dnf
+    install:
+      packages:
+        - git
+        - curl
+        - tar
+        - unzip
+        - xz
+        - zstd
+        - jq
+        - which
+        - findutils
+        - diffutils
+        - python3
+        - gcc
+        - gcc-c++
+        - make
+        - pkgconf-pkg-config
+        - protobuf-compiler
+        - protobuf-devel
+        - podman
+        - shadow-utils
+        - libicu

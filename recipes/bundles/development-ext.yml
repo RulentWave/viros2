@@ -1,4 +1,5 @@
 modules:
+  - from-file: bundles/development-base.yml
   - type: dnf
     repos:
       keys:
@@ -50,18 +51,6 @@ modules:
         - dfu-util
         - dfu-programmer
         - ipcalc
-        # boxxy-terminal dependencies
-        - pkgconf-pkg-config
-        - gtk4-devel
-        - libadwaita-devel
-        - gtksourceview5-devel
-        - gstreamer1-devel
-        - gstreamer1-plugins-base-devel
-        - gstreamer1-plugins-good
-        - gstreamer1-plugin-libav
-        - gdk-pixbuf2-devel
-        - glib2-devel
-        - sqlite-devel
     group-install:
       with-optional: false
       packages:

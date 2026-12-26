@@ -16,7 +16,7 @@ platforms:
 modules:
   - from-file: bundles/base.yml
   - from-file: bundles/base-systemd.yml
-  - from-file: bundles/development.yml
+  - from-file: bundles/development-ext.yml
   - from-file: bundles/desktop.yml
   - from-file: bundles/nix.yml
   - type: signing # this sets up the proper policy & signing files for signed images to work fully
