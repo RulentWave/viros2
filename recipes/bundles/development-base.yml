@@ -22,3 +22,4 @@ modules:
         - podman
         - shadow-utils
         - libicu
+        - rustup
