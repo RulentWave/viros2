@@ -64,3 +64,4 @@ modules:
         - wezterm-mux-server
         - usbguard
         - yt-dlp
+        - fastfetch
