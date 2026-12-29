@@ -9,7 +9,6 @@ modules:
       skip-broken: true
       skip-unavailable: true
       packages:
-        - rustup
         - black
         - python3-isort
         - python3-yapf
