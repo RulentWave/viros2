@@ -23,3 +23,4 @@ modules:
         - shadow-utils
         - libicu
         - rustup
+        - pnpm
